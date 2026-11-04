@@ -558,6 +558,82 @@ static int test_strict_pac_landing_pad() {
   return a && b ? 0 : 1;
 }
 
+static std::atomic<dobby_dummy_func_t> g_pac_aware_original{nullptr};
+static long replacement_pac_aware(long value) {
+  auto original = reinterpret_cast<long (*)(long)>(g_pac_aware_original.load(std::memory_order_acquire));
+  return original ? original(value) + 100 : -1;
+}
+
+static int test_pac_aware_entry() {
+  struct Case { const char* name; long (*target)(long); long expected; uint32_t landing; };
+  const Case cases[] = {
+      {"paciasp", review_paciasp, 11, 0xd503233f},
+      {"pacibsp", review_pacibsp, 12, 0xd503237f},
+  };
+  bool all_ok = true;
+  for (const auto& test : cases) {
+    uint32_t saved[2] = {};
+    memcpy(saved, reinterpret_cast<void*>(test.target), sizeof(saved));
+    DobbyHookOptions options = {
+        sizeof(options), DOBBY_BRANCH_REQUIRE_NEAR,
+        DOBBY_HOOK_REQUIRE_CONCURRENT_SAFE | DOBBY_HOOK_VALIDATE_BACKUP |
+            DOBBY_HOOK_PRESERVE_LANDING_PAD | DOBBY_HOOK_EXPERIMENTAL_PAC_SP,
+        0, reinterpret_cast<void*>(test.target),
+        reinterpret_cast<dobby_dummy_func_t>(replacement_pac_aware)};
+    DobbyHookResult prepared = {sizeof(prepared)};
+    const int prep = DobbyPrepareHook(&options, &prepared);
+    int commit = -1, destroy = -1;
+    bool good = saved[0] == test.landing && prep == RS_SUCCESS && prepared.original && prepared.patch_size == 4;
+    if (prep == RS_SUCCESS) {
+      g_pac_aware_original.store(prepared.original, std::memory_order_release);
+      DobbyHookResult committed = {sizeof(committed)};
+      commit = DobbyCommitHook(prepared.handle, &committed);
+      if (commit == RS_SUCCESS) {
+        uint32_t patched[2] = {};
+        memcpy(patched, reinterpret_cast<void*>(test.target), sizeof(patched));
+        good &= patched[0] == saved[0] && patched[1] != saved[1];
+        for (int i = 0; i < 200 && good; ++i) {
+          good &= test.target(7) == test.expected + 100;
+          good &= reinterpret_cast<long (*)(long)>(prepared.original)(7) == test.expected;
+        }
+        DobbyHookResult removed = {sizeof(removed)};
+        destroy = DobbyDestroyHook(prepared.handle, &removed);
+      } else {
+        DobbyHookResult aborted = {sizeof(aborted)};
+        DobbyAbortHook(prepared.handle, &aborted);
+      }
+    }
+    g_pac_aware_original.store(nullptr, std::memory_order_release);
+    uint32_t restored[2] = {};
+    memcpy(restored, reinterpret_cast<void*>(test.target), sizeof(restored));
+    good &= commit == RS_SUCCESS && destroy == RS_SUCCESS &&
+            memcmp(saved, restored, sizeof(saved)) == 0 && test.target(7) == test.expected;
+    printf("pac-aware-%s: prepared=%d status=%u commit=%d destroy=%d result=%s\n",
+           test.name, prep, prepared.status, commit, destroy, good ? "PASS" : "FAIL");
+    all_ok &= good;
+  }
+  return all_ok ? 0 : 1;
+}
+
+static int test_pac_aware_backup_cycle() {
+  // Calling the returned original would resume directly at this replacement.
+  // The verifier must check the caller's replacement, not only the generated
+  // PAC gateway that forwards to it.
+  auto *entry = reinterpret_cast<uint8_t *>(review_paciasp);
+  DobbyHookOptions options = {
+      sizeof(options), DOBBY_BRANCH_REQUIRE_NEAR,
+      DOBBY_HOOK_REQUIRE_CONCURRENT_SAFE | DOBBY_HOOK_VALIDATE_BACKUP |
+          DOBBY_HOOK_PRESERVE_LANDING_PAD | DOBBY_HOOK_EXPERIMENTAL_PAC_SP,
+      0, entry, reinterpret_cast<dobby_dummy_func_t>(entry + 8)};
+  DobbyHookResult result = {sizeof(result)};
+  const int prepared = DobbyPrepareHook(&options, &result);
+  const bool ok = prepared == RS_FAILED && result.status == DOBBY_HOOK_BACKUP_INVALID &&
+                  result.handle == 0 && result.original == nullptr;
+  printf("pac-aware-backup-cycle: prepared=%d status=%u result=%s\n", prepared, result.status,
+         ok ? "PASS" : "FAIL");
+  return ok ? 0 : 1;
+}
+
 static int test_strict_bti_ownership() {
   DobbyHookOptions first_options = {sizeof(first_options),
                                     DOBBY_BRANCH_REQUIRE_NEAR,
@@ -1161,6 +1237,10 @@ int main(int argc, char **argv) {
     return test_strict_bti_entry();
   if (argc > 1 && strcmp(argv[1], "strict-pac-landing") == 0)
     return test_strict_pac_landing_pad();
+  if (argc > 1 && strcmp(argv[1], "pac-aware") == 0)
+    return test_pac_aware_entry();
+  if (argc > 1 && strcmp(argv[1], "pac-aware-backup-cycle") == 0)
+    return test_pac_aware_backup_cycle();
   if (argc > 1 && strcmp(argv[1], "strict-bti-ownership") == 0)
     return test_strict_bti_ownership();
   if (argc > 1 && strcmp(argv[1], "strict-bti-foreign-destroy") == 0)

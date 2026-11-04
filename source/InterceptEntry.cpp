@@ -10,6 +10,9 @@ InterceptEntry::InterceptEntry(InterceptEntryType type, addr_t address) {
   this->state = InterceptEntryState::Installing;
   this->logical_target = 0;
   this->landing_pad_size = 0;
+  this->pac_sp_insn = 0;
+  this->pac_gateway = 0;
+  this->pac_original_wrapper = 0;
   this->patched_size = 0;
   this->relocated_addr = 0;
   this->relocated_size = 0;

@@ -208,6 +208,9 @@ enum {
   // function entry. On ARM64 a leading BTI instruction remains in place and
   // the physical inline patch starts at target+4.
   DOBBY_HOOK_PRESERVE_LANDING_PAD = 1u << 3,
+  // Opt-in PAC-SP entry preservation and replacement/original gateways.
+  // Hardware PAC/BTI validation is still required on native ARM64 devices.
+  DOBBY_HOOK_EXPERIMENTAL_PAC_SP = 1u << 4,
 };
 typedef struct {
   uint32_t struct_size;

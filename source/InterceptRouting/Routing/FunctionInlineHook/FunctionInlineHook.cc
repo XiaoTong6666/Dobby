@@ -1,4 +1,5 @@
 #include "dobby_internal.h"
+#include "MemoryAllocator/NearMemoryAllocator.h"
 
 #include "Interceptor.h"
 #include "InterceptRouting/Routing/FunctionInlineHook/FunctionInlineHookRouting.h"
@@ -101,6 +102,47 @@ bool IsArm64Bti(uint32_t instruction) {
   return (instruction & 0xffffff3fu) == 0xd503241fu;
 }
 
+// Direct B can reach [-128MiB,+128MiB). Never emit an indirect jump to
+// a BTI-C-only PACIASP replacement.
+uint32_t EncodeArm64NearB(addr_t from, addr_t to) {
+  const int64_t delta = static_cast<int64_t>(to) - static_cast<int64_t>(from);
+  if ((delta & 3) != 0 || delta < -(INT64_C(1) << 27) || delta >= (INT64_C(1) << 27))
+    return 0;
+  return 0x14000000u | (static_cast<uint32_t>(delta >> 2) & 0x03ffffffu);
+}
+
+addr_t EmitPacPairBranch(addr_t pos, uint32_t prefix, addr_t target) {
+  auto* code = NearMemoryAllocator::SharedAllocator()->allocateNearExecMemory(
+      8, pos, (INT64_C(1) << 26));
+  if (!code)
+    return 0;
+  const addr_t address = reinterpret_cast<addr_t>(code);
+  const uint32_t branch = EncodeArm64NearB(address + 4, target);
+  if (!branch)
+    return 0;
+  uint32_t instructions[2] = {prefix, branch};
+  return DobbyCodePatch(code, reinterpret_cast<uint8_t*>(instructions),
+                        sizeof(instructions)) == kMemoryOperationSuccess ? address : 0;
+}
+
+// PAC entry gateway: A64 B from the patched instruction reaches this near stub.
+// The replacement may be anywhere in address space. x16 is the AAPCS64 IP0
+// scratch register; BR x16 uses a call-compatible BTI branch type on ARM64.
+addr_t EmitPacFarGateway(addr_t pos, uint32_t inverse, addr_t replacement) {
+  auto* code = NearMemoryAllocator::SharedAllocator()->allocateNearExecMemory(
+      24, pos, (INT64_C(1) << 26));
+  if (!code)
+    return 0;
+  // autiasp/autibsp; ldr x16, [pc+12]; br x16; nop; .quad replacement
+  uint32_t instructions[6] = {inverse, 0x58000070u, 0xd61f0200u, 0xd503201fu, 0, 0};
+  const uint64_t address = static_cast<uint64_t>(replacement);
+  memcpy(&instructions[4], &address, sizeof(address));
+  return DobbyCodePatch(code, reinterpret_cast<uint8_t*>(instructions),
+                        sizeof(instructions)) == kMemoryOperationSuccess
+             ? reinterpret_cast<addr_t>(code)
+             : 0;
+}
+
 bool IsArm64PacSpLandingPad(uint32_t instruction) {
   // PACIASP/PACIBSP are valid BTI-C landing pads on branch-protected ELF,
   // but unlike explicit BTI they mutate LR and are part of the function's
@@ -193,8 +235,15 @@ enum class Arm64BackupValidation {
   Unsupported,
 };
 
+bool IsHookPatchOrReplacement(addr_t address, addr_t patch_begin, addr_t patch_end,
+                              addr_t replacement_address, addr_t gateway_address) {
+  return (address >= patch_begin && address < patch_end) || address == replacement_address ||
+         (gateway_address != 0 && address == gateway_address);
+}
+
 Arm64BackupValidation ValidateArm64ResumeChain(addr_t resume, addr_t logical_target, uint32_t landing_pad_size,
-                                               addr_t patch_begin, addr_t patch_end, addr_t replacement_address) {
+                                               addr_t patch_begin, addr_t patch_end, addr_t replacement_address,
+                                               addr_t gateway_address) {
   // This is deliberately a bounded control-flow-chain verifier, not a full
   // function disassembler.  Follow all immediately reachable direct branch
   // edges (including both sides of conditionals) until a normal instruction
@@ -208,7 +257,7 @@ Arm64BackupValidation ValidateArm64ResumeChain(addr_t resume, addr_t logical_tar
   bool reached_safe_frontier = false;
 
   auto queue = [&](addr_t target) -> Arm64BackupValidation {
-    if ((target >= patch_begin && target < patch_end) || target == replacement_address ||
+    if (IsHookPatchOrReplacement(target, patch_begin, patch_end, replacement_address, gateway_address) ||
         (landing_pad_size != 0 && target == logical_target))
       return Arm64BackupValidation::Invalid;
     for (size_t i = 0; i < visited_count; ++i) {
@@ -227,7 +276,7 @@ Arm64BackupValidation ValidateArm64ResumeChain(addr_t resume, addr_t logical_tar
 
   while (pending_count != 0) {
     const addr_t pc = pending[--pending_count];
-    if ((pc >= patch_begin && pc < patch_end) || pc == replacement_address ||
+    if (IsHookPatchOrReplacement(pc, patch_begin, patch_end, replacement_address, gateway_address) ||
         (landing_pad_size != 0 && pc == logical_target))
       return Arm64BackupValidation::Invalid;
     bool already_visited = false;
@@ -264,7 +313,7 @@ Arm64BackupValidation ValidateArm64ResumeChain(addr_t resume, addr_t logical_tar
     }
     if (IsArm64Call(instruction)) {
       const addr_t target = DecodeArm64DirectBranchTarget(pc, instruction);
-      if ((target >= patch_begin && target < patch_end) || target == replacement_address)
+      if (IsHookPatchOrReplacement(target, patch_begin, patch_end, replacement_address, gateway_address))
         return Arm64BackupValidation::Invalid;
       const auto status = queue(pc + sizeof(uint32_t));
       if (status != Arm64BackupValidation::Valid)
@@ -303,7 +352,7 @@ Arm64BackupValidation ValidateArm64Backup(const InterceptEntry *entry, dobby_dum
       return Arm64BackupValidation::Invalid;
     uint32_t landing = 0;
     memcpy(&landing, reinterpret_cast<const void *>(entry->logical_target), sizeof(landing));
-    if (!IsArm64Bti(landing))
+    if (!IsArm64Bti(landing) && !(entry->pac_sp_insn != 0 && entry->pac_sp_insn == landing))
       return Arm64BackupValidation::Invalid;
   }
 
@@ -312,6 +361,7 @@ Arm64BackupValidation ValidateArm64Backup(const InterceptEntry *entry, dobby_dum
     return Arm64BackupValidation::Invalid;
   const addr_t patch_end = patch_begin + entry->origin_insn_size;
   const addr_t replacement_address = reinterpret_cast<addr_t>(replacement);
+  const addr_t gateway_address = entry->pac_gateway;
   const addr_t relocated_begin = entry->relocated_addr;
   if (relocated_begin > UINTPTR_MAX - entry->relocated_size)
     return Arm64BackupValidation::Invalid;
@@ -339,12 +389,13 @@ Arm64BackupValidation ValidateArm64Backup(const InterceptEntry *entry, dobby_dum
   auto queue = [&](addr_t target) -> Arm64BackupValidation {
     if (target == patch_end) {
       const auto resume_status = ValidateArm64ResumeChain(target, entry->logical_target, entry->landing_pad_size,
-                                                          patch_begin, patch_end, replacement_address);
+                                                          patch_begin, patch_end, replacement_address,
+                                                          gateway_address);
       if (resume_status == Arm64BackupValidation::Valid)
         reached_safe_terminal = true;
       return resume_status;
     }
-    if ((target >= patch_begin && target < patch_end) || target == replacement_address)
+    if (IsHookPatchOrReplacement(target, patch_begin, patch_end, replacement_address, gateway_address))
       return Arm64BackupValidation::Invalid;
     if (target < relocated_begin || target >= relocated_end)
       return Arm64BackupValidation::Unsupported;
@@ -364,7 +415,7 @@ Arm64BackupValidation ValidateArm64Backup(const InterceptEntry *entry, dobby_dum
 
   while (pending_count != 0) {
     const addr_t pc = pending[--pending_count];
-    if ((pc >= patch_begin && pc < patch_end) || pc == replacement_address)
+    if (IsHookPatchOrReplacement(pc, patch_begin, patch_end, replacement_address, gateway_address))
       return Arm64BackupValidation::Invalid;
     bool already_visited = false;
     for (size_t i = 0; i < visited_count; ++i) {
@@ -397,7 +448,7 @@ Arm64BackupValidation ValidateArm64Backup(const InterceptEntry *entry, dobby_dum
 
     if (IsArm64Call(instruction)) {
       const addr_t target = DecodeArm64DirectBranchTarget(pc, instruction);
-      if ((target >= patch_begin && target < patch_end) || target == replacement_address ||
+      if (IsHookPatchOrReplacement(target, patch_begin, patch_end, replacement_address, gateway_address) ||
           (target >= relocated_begin && target < relocated_end))
         return Arm64BackupValidation::Invalid;
       const auto status = queue(pc + sizeof(uint32_t));
@@ -453,6 +504,11 @@ InterceptEntry *FindTransaction(DobbyHookHandle handle) {
   return nullptr;
 }
 
+dobby_dummy_func_t CallableOriginal(const InterceptEntry *entry) {
+  return reinterpret_cast<dobby_dummy_func_t>(
+      entry->pac_original_wrapper ? entry->pac_original_wrapper : entry->relocated_addr);
+}
+
 bool ResetResult(DobbyHookResult *result) {
   if (!result || result->struct_size < sizeof(DobbyHookResult))
     return false;
@@ -505,7 +561,8 @@ PUBLIC int DobbyPrepareHook(const DobbyHookOptions *options, DobbyHookResult *re
   if (!options || options->struct_size < sizeof(DobbyHookOptions) || !options->target || !options->replacement ||
       options->reserved || options->branch_policy > DOBBY_BRANCH_FORCE_LONG ||
       (options->flags & ~(DOBBY_HOOK_REQUIRE_CONCURRENT_SAFE | DOBBY_HOOK_REQUIRE_PRISTINE_ENTRY |
-                          DOBBY_HOOK_VALIDATE_BACKUP | DOBBY_HOOK_PRESERVE_LANDING_PAD)))
+                          DOBBY_HOOK_VALIDATE_BACKUP | DOBBY_HOOK_PRESERVE_LANDING_PAD |
+                          DOBBY_HOOK_EXPERIMENTAL_PAC_SP)))
     return Fail(result, DOBBY_HOOK_INVALID_ARGUMENT);
   if (options->struct_size > sizeof(DobbyHookOptions) && options->struct_size < sizeof(DobbyHookOptionsQuiescentV2))
     return Fail(result, DOBBY_HOOK_INVALID_ARGUMENT);
@@ -533,6 +590,7 @@ PUBLIC int DobbyPrepareHook(const DobbyHookOptions *options, DobbyHookResult *re
   const addr_t logical_target = reinterpret_cast<addr_t>(address);
   addr_t patch_target = logical_target;
   uint32_t landing_pad_size = 0;
+  uint32_t pac_sp_instruction = 0;
 #if defined(TARGET_ARCH_ARM64)
   if (options->flags & DOBBY_HOOK_PRESERVE_LANDING_PAD) {
     if (!IsReadableAddress(logical_target, sizeof(uint32_t)))
@@ -545,11 +603,13 @@ PUBLIC int DobbyPrepareHook(const DobbyHookOptions *options, DobbyHookResult *re
       landing_pad_size = sizeof(uint32_t);
       patch_target = logical_target + landing_pad_size;
     } else if (IsArm64PacSpLandingPad(first)) {
-      // PACIASP/PACIBSP are legitimate indirect-call landing pads but also
-      // modify LR.  Treating them like marker-only BTI would break the
-      // PAC/AUT pairing for replacement/original.  Fail closed until a
-      // dedicated PAuth-aware patch/backup scheme exists.
-      return Fail(result, DOBBY_HOOK_TARGET_UNSUPPORTED);
+      if (!(options->flags & DOBBY_HOOK_EXPERIMENTAL_PAC_SP) ||
+          options->branch_policy != DOBBY_BRANCH_REQUIRE_NEAR ||
+          !(options->flags & DOBBY_HOOK_VALIDATE_BACKUP))
+        return Fail(result, DOBBY_HOOK_TARGET_UNSUPPORTED);
+      landing_pad_size = sizeof(uint32_t);
+      patch_target += landing_pad_size;
+      pac_sp_instruction = first;
     }
   }
 #else
@@ -580,6 +640,7 @@ PUBLIC int DobbyPrepareHook(const DobbyHookOptions *options, DobbyHookResult *re
   auto *entry = pending.get();
   entry->patched_addr = patch_target;
   entry->landing_pad_size = landing_pad_size;
+  entry->pac_sp_insn = pac_sp_instruction;
   entry->transaction_id = g_next_transaction_id++;
   entry->branch_policy = options->branch_policy;
   entry->hook_flags = options->flags;
@@ -588,6 +649,15 @@ PUBLIC int DobbyPrepareHook(const DobbyHookOptions *options, DobbyHookResult *re
     entry->quiescence_acquire = exclusive->acquire;
     entry->quiescence_release = exclusive->release;
   }
+#if defined(TARGET_ARCH_ARM64)
+  if (pac_sp_instruction != 0) {
+    const uint32_t inverse = pac_sp_instruction == 0xd503233fu ? 0xd50323bfu : 0xd50323ffu;
+    entry->pac_gateway = EmitPacFarGateway(patch_target, inverse, reinterpret_cast<addr_t>(replacement));
+    if (!entry->pac_gateway)
+      return Fail(result, DOBBY_HOOK_TARGET_UNSUPPORTED);
+    replacement = reinterpret_cast<dobby_dummy_func_t>(entry->pac_gateway);
+  }
+#endif
   auto *routing = new FunctionInlineHookRouting(entry, replacement);
 
   // Reserve BEFORE relocation. Another thread's Prepare or legacy DobbyHook
@@ -599,6 +669,16 @@ PUBLIC int DobbyPrepareHook(const DobbyHookOptions *options, DobbyHookResult *re
     Interceptor::SharedInstance()->remove(entry->patched_addr);
     return Fail(result, near_unavailable ? DOBBY_HOOK_NEAR_UNAVAILABLE : DOBBY_HOOK_RELOCATION_FAILED);
   }
+#if defined(TARGET_ARCH_ARM64)
+  if (entry->pac_sp_insn != 0) {
+    entry->pac_original_wrapper =
+        EmitPacPairBranch(entry->relocated_addr, entry->pac_sp_insn, entry->relocated_addr);
+    if (!entry->pac_original_wrapper) {
+      Interceptor::SharedInstance()->remove(entry->patched_addr);
+      return Fail(result, DOBBY_HOOK_TARGET_UNSUPPORTED);
+    }
+  }
+#endif
   if (options->flags & DOBBY_HOOK_REQUIRE_PRISTINE_ENTRY) {
     const size_t strict_span =
         std::max(kStrictEntryFingerprintBytes, static_cast<size_t>(entry->landing_pad_size) + entry->origin_insn_size);
@@ -611,7 +691,9 @@ PUBLIC int DobbyPrepareHook(const DobbyHookOptions *options, DobbyHookResult *re
   }
   if (options->flags & DOBBY_HOOK_VALIDATE_BACKUP) {
 #if defined(TARGET_ARCH_ARM64)
-    const auto validation = ValidateArm64Backup(entry, replacement);
+    // The generated PAC gateway must not hide a recursion into the caller's
+    // actual replacement. Validate both addresses, not only the gateway.
+    const auto validation = ValidateArm64Backup(entry, options->replacement);
     if (validation != Arm64BackupValidation::Valid) {
       Interceptor::SharedInstance()->remove(entry->patched_addr);
       return Fail(result, validation == Arm64BackupValidation::Unsupported ? DOBBY_HOOK_TARGET_UNSUPPORTED
@@ -628,7 +710,7 @@ PUBLIC int DobbyPrepareHook(const DobbyHookOptions *options, DobbyHookResult *re
   }
 
   result->handle = entry->transaction_id;
-  result->original = reinterpret_cast<dobby_dummy_func_t>(entry->relocated_addr);
+  result->original = CallableOriginal(entry);
   result->patch_size = static_cast<uint32_t>(entry->routing->GetTrampolineBuffer()->GetBufferSize());
 #if defined(TARGET_ARCH_ARM64)
   result->selected_branch =
@@ -652,7 +734,7 @@ PUBLIC int DobbyCommitHook(DobbyHookHandle handle, DobbyHookResult *result) {
     return Fail(result, DOBBY_HOOK_INVALID_STATE);
 
   result->handle = handle;
-  result->original = reinterpret_cast<dobby_dummy_func_t>(entry->relocated_addr);
+  result->original = CallableOriginal(entry);
   result->patch_size = static_cast<uint32_t>(entry->routing->GetTrampolineBuffer()->GetBufferSize());
 #if defined(TARGET_ARCH_ARM64)
   result->selected_branch =
@@ -724,7 +806,7 @@ PUBLIC int DobbyDestroyHook(DobbyHookHandle handle, DobbyHookResult *result) {
     return Fail(result, DOBBY_HOOK_INVALID_STATE);
   if (entry->state == InterceptEntryState::Active && !DobbyInstalledEntryMatches(entry)) {
     result->handle = handle;
-    result->original = reinterpret_cast<dobby_dummy_func_t>(entry->relocated_addr);
+    result->original = CallableOriginal(entry);
     result->target_may_be_patched = 1;
     return Fail(result, DOBBY_HOOK_TARGET_CHANGED);
   }
@@ -737,7 +819,7 @@ PUBLIC int DobbyDestroyHook(DobbyHookHandle handle, DobbyHookResult *result) {
     auto *current = FindTransaction(handle);
     if (current && current->state == InterceptEntryState::Active && !DobbyInstalledEntryMatches(current)) {
       result->handle = handle;
-      result->original = reinterpret_cast<dobby_dummy_func_t>(current->relocated_addr);
+      result->original = CallableOriginal(current);
       result->target_may_be_patched = 1;
       return Fail(result, DOBBY_HOOK_TARGET_CHANGED);
     }

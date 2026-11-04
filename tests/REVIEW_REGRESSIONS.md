@@ -157,3 +157,21 @@ a local cache flush as cross-core synchronization.
 This establishes the synchronized single-instruction path on tested
 systems, not the safety of long patches under concurrent execution or
 permission to replace a native bridge's privately owned PROT_NONE mapping.
+
+## Opt-in PACIASP/PACIBSP near Inline Hook experiment (2026-11-04)
+
+The opt-in flag DOBBY_HOOK_EXPERIMENTAL_PAC_SP, used with
+DOBBY_HOOK_PRESERVE_LANDING_PAD | DOBBY_HOOK_VALIDATE_BACKUP and
+DOBBY_BRANCH_REQUIRE_NEAR, preserves the original PAC-SP instruction, patches
+the next instruction, and uses PAC-aware replacement/original gateways.
+Without opt-in, strict-pac-landing still rejects PACIASP/PACIBSP.
+
+Run dobby_android_arm64_review pac-aware to exercise both A-key and B-key
+function entries, 200 replacement/original round trips, and restoration.
+Run dobby_android_arm64_review pac-aware-backup-cycle to verify that the
+backup verifier still checks the caller's original replacement address,
+not just the PAC gateway that forwards to it.
+The full run_android_arm64_review.sh includes this case.
+
+The Android 17 x86_64 AVD with ARM64 native translation ran this test,
+but hardware-enforced PAC authentication and BTI are not verified here.
