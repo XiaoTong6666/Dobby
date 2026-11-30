@@ -547,8 +547,8 @@ static int test_strict_pac_landing_pad() {
                                 reinterpret_cast<dobby_dummy_func_t>(replacement_transaction)};
     DobbyHookResult result = {sizeof(result)};
     const int prepared = DobbyPrepareHook(&options, &result);
-    const bool ok = prepared == RS_FAILED && result.status == DOBBY_HOOK_TARGET_UNSUPPORTED &&
-                    result.handle == 0 && result.original == nullptr;
+    const bool ok = prepared == RS_FAILED && result.status == DOBBY_HOOK_TARGET_UNSUPPORTED && result.handle == 0 &&
+                    result.original == nullptr;
     printf("strict-pac-landing-%s: prepared=%d status=%u result=%s\n", label, prepared, result.status,
            ok ? "PASS" : "FAIL");
     return ok;
@@ -565,21 +565,27 @@ static long replacement_pac_aware(long value) {
 }
 
 static int test_pac_aware_entry() {
-  struct Case { const char* name; long (*target)(long); long expected; uint32_t landing; };
+  struct Case {
+    const char *name;
+    long (*target)(long);
+    long expected;
+    uint32_t landing;
+  };
   const Case cases[] = {
       {"paciasp", review_paciasp, 11, 0xd503233f},
       {"pacibsp", review_pacibsp, 12, 0xd503237f},
   };
   bool all_ok = true;
-  for (const auto& test : cases) {
+  for (const auto &test : cases) {
     uint32_t saved[2] = {};
-    memcpy(saved, reinterpret_cast<void*>(test.target), sizeof(saved));
-    DobbyHookOptions options = {
-        sizeof(options), DOBBY_BRANCH_REQUIRE_NEAR,
-        DOBBY_HOOK_REQUIRE_CONCURRENT_SAFE | DOBBY_HOOK_VALIDATE_BACKUP |
-            DOBBY_HOOK_PRESERVE_LANDING_PAD | DOBBY_HOOK_EXPERIMENTAL_PAC_SP,
-        0, reinterpret_cast<void*>(test.target),
-        reinterpret_cast<dobby_dummy_func_t>(replacement_pac_aware)};
+    memcpy(saved, reinterpret_cast<void *>(test.target), sizeof(saved));
+    DobbyHookOptions options = {sizeof(options),
+                                DOBBY_BRANCH_REQUIRE_NEAR,
+                                DOBBY_HOOK_REQUIRE_CONCURRENT_SAFE | DOBBY_HOOK_VALIDATE_BACKUP |
+                                    DOBBY_HOOK_PRESERVE_LANDING_PAD | DOBBY_HOOK_EXPERIMENTAL_PAC_SP,
+                                0,
+                                reinterpret_cast<void *>(test.target),
+                                reinterpret_cast<dobby_dummy_func_t>(replacement_pac_aware)};
     DobbyHookResult prepared = {sizeof(prepared)};
     const int prep = DobbyPrepareHook(&options, &prepared);
     int commit = -1, destroy = -1;
@@ -590,7 +596,7 @@ static int test_pac_aware_entry() {
       commit = DobbyCommitHook(prepared.handle, &committed);
       if (commit == RS_SUCCESS) {
         uint32_t patched[2] = {};
-        memcpy(patched, reinterpret_cast<void*>(test.target), sizeof(patched));
+        memcpy(patched, reinterpret_cast<void *>(test.target), sizeof(patched));
         good &= patched[0] == saved[0] && patched[1] != saved[1];
         for (int i = 0; i < 200 && good; ++i) {
           good &= test.target(7) == test.expected + 100;
@@ -605,14 +611,59 @@ static int test_pac_aware_entry() {
     }
     g_pac_aware_original.store(nullptr, std::memory_order_release);
     uint32_t restored[2] = {};
-    memcpy(restored, reinterpret_cast<void*>(test.target), sizeof(restored));
-    good &= commit == RS_SUCCESS && destroy == RS_SUCCESS &&
-            memcmp(saved, restored, sizeof(saved)) == 0 && test.target(7) == test.expected;
-    printf("pac-aware-%s: prepared=%d status=%u commit=%d destroy=%d result=%s\n",
-           test.name, prep, prepared.status, commit, destroy, good ? "PASS" : "FAIL");
+    memcpy(restored, reinterpret_cast<void *>(test.target), sizeof(restored));
+    good &= commit == RS_SUCCESS && destroy == RS_SUCCESS && memcmp(saved, restored, sizeof(saved)) == 0 &&
+            test.target(7) == test.expected;
+    printf("pac-aware-%s: prepared=%d status=%u commit=%d destroy=%d result=%s\n", test.name, prep, prepared.status,
+           commit, destroy, good ? "PASS" : "FAIL");
     all_ok &= good;
   }
   return all_ok ? 0 : 1;
+}
+
+static int test_landing_pad_changed() {
+  // Only change the preserved word, leaving the entire stolen span intact.
+  // Anonymous executable mappings intentionally do not request pristine ELF.
+  const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  auto *code = static_cast<uint32_t *>(mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  if (code == MAP_FAILED)
+    return 1;
+  bool ok = true;
+  const uint32_t landings[] = {0xd503233fu, 0xd503237fu, 0xd503245fu};
+  const uint32_t changed[] = {0xd503237fu, 0xd503233fu, 0xd503249fu};
+  for (size_t i = 0; i < 3; ++i) {
+    if (mprotect(code, page, PROT_READ | PROT_WRITE) != 0)
+      return 1;
+    code[0] = landings[i];
+    code[1] = 0xd28000e0u; // mov x0,#7
+    code[2] = i == 0 ? 0xd50323bfu : i == 1 ? 0xd50323ffu : 0xd503201fu;
+    code[3] = 0xd65f03c0u;
+    __builtin___clear_cache(reinterpret_cast<char *>(code), reinterpret_cast<char *>(code + 4));
+    if (mprotect(code, page, PROT_READ | PROT_EXEC) != 0)
+      return 1;
+    DobbyHookOptions options{sizeof(options),
+                             DOBBY_BRANCH_REQUIRE_NEAR,
+                             DOBBY_HOOK_VALIDATE_BACKUP | DOBBY_HOOK_PRESERVE_LANDING_PAD |
+                                 DOBBY_HOOK_EXPERIMENTAL_PAC_SP,
+                             0,
+                             code,
+                             reinterpret_cast<dobby_dummy_func_t>(replacement_pac_aware)};
+    DobbyHookResult r{sizeof(r)};
+    if (DobbyPrepareHook(&options, &r) != RS_SUCCESS) {
+      printf("landing-pad prepare status=%u\n", r.status);
+      return 1;
+    }
+    const auto ticket = r.handle;
+    if (DobbyCodePatch(code, reinterpret_cast<uint8_t *>(const_cast<uint32_t *>(&changed[i])), 4) !=
+        kMemoryOperationSuccess)
+      return 1;
+    ok &= DobbyCommitHook(ticket, &r) == RS_FAILED && r.status == DOBBY_HOOK_TARGET_CHANGED && !r.ever_published &&
+          r.handle == ticket && code[0] == changed[i] && code[1] == 0xd28000e0u;
+    ok &= DobbyAbortHook(ticket, &r) == RS_SUCCESS;
+  }
+  munmap(code, page);
+  printf("landing-pad-changed: result=%s\n", ok ? "PASS" : "FAIL");
+  return ok ? 0 : 1;
 }
 
 static int test_pac_aware_backup_cycle() {
@@ -620,17 +671,18 @@ static int test_pac_aware_backup_cycle() {
   // The verifier must check the caller's replacement, not only the generated
   // PAC gateway that forwards to it.
   auto *entry = reinterpret_cast<uint8_t *>(review_paciasp);
-  DobbyHookOptions options = {
-      sizeof(options), DOBBY_BRANCH_REQUIRE_NEAR,
-      DOBBY_HOOK_REQUIRE_CONCURRENT_SAFE | DOBBY_HOOK_VALIDATE_BACKUP |
-          DOBBY_HOOK_PRESERVE_LANDING_PAD | DOBBY_HOOK_EXPERIMENTAL_PAC_SP,
-      0, entry, reinterpret_cast<dobby_dummy_func_t>(entry + 8)};
+  DobbyHookOptions options = {sizeof(options),
+                              DOBBY_BRANCH_REQUIRE_NEAR,
+                              DOBBY_HOOK_REQUIRE_CONCURRENT_SAFE | DOBBY_HOOK_VALIDATE_BACKUP |
+                                  DOBBY_HOOK_PRESERVE_LANDING_PAD | DOBBY_HOOK_EXPERIMENTAL_PAC_SP,
+                              0,
+                              entry,
+                              reinterpret_cast<dobby_dummy_func_t>(entry + 8)};
   DobbyHookResult result = {sizeof(result)};
   const int prepared = DobbyPrepareHook(&options, &result);
-  const bool ok = prepared == RS_FAILED && result.status == DOBBY_HOOK_BACKUP_INVALID &&
-                  result.handle == 0 && result.original == nullptr;
-  printf("pac-aware-backup-cycle: prepared=%d status=%u result=%s\n", prepared, result.status,
-         ok ? "PASS" : "FAIL");
+  const bool ok = prepared == RS_FAILED && result.status == DOBBY_HOOK_BACKUP_INVALID && result.handle == 0 &&
+                  result.original == nullptr;
+  printf("pac-aware-backup-cycle: prepared=%d status=%u result=%s\n", prepared, result.status, ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;
 }
 
@@ -1239,6 +1291,8 @@ int main(int argc, char **argv) {
     return test_strict_pac_landing_pad();
   if (argc > 1 && strcmp(argv[1], "pac-aware") == 0)
     return test_pac_aware_entry();
+  if (argc > 1 && strcmp(argv[1], "landing-pad-changed") == 0)
+    return test_landing_pad_changed();
   if (argc > 1 && strcmp(argv[1], "pac-aware-backup-cycle") == 0)
     return test_pac_aware_backup_cycle();
   if (argc > 1 && strcmp(argv[1], "strict-bti-ownership") == 0)

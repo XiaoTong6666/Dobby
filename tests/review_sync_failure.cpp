@@ -26,6 +26,7 @@ static long replacement(long) {
   return 123;
 }
 static std::atomic<int> failures{0};
+static int failure_limit = 2;
 static std::atomic<bool> deny_support{false};
 extern "C" long __real_syscall(long number, ...);
 extern "C" long __wrap_syscall(long number, ...) {
@@ -40,7 +41,7 @@ extern "C" long __wrap_syscall(long number, ...) {
   if (number == SYS_membarrier && a == MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE) {
     uint32_t word = 0;
     memcpy(&word, reinterpret_cast<const void *>(review_sync_target), sizeof(word));
-    if (((word & 0x7c000000u) == 0x14000000u || failures.load() > 0) && failures.load() < 2) {
+    if (((word & 0x7c000000u) == 0x14000000u || failures.load() > 0) && failures.load() < failure_limit) {
       failures.fetch_add(1);
       errno = EIO;
       return -1;
@@ -90,6 +91,19 @@ int main(int argc, char **argv) {
             review_sync_target(0) == 7 && Interceptor::SharedInstance()->count() == 0 && failures.load() == 0;
     }
     printf("sync-compat: mode=%u result=%s\n", r.sync_mode, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+  }
+  if (argc == 2 && strcmp(argv[1], "--rolled-back") == 0) {
+    failure_limit = 1;
+    dobby_require_near_branch_trampoline(true);
+    dobby_dummy_func_t original = nullptr;
+    const int status = DobbyHook(reinterpret_cast<void *>(review_sync_target),
+                                 reinterpret_cast<dobby_dummy_func_t>(replacement), &original);
+    const bool ok = status == RS_FAILED && failures.load() == 1 && original &&
+                    reinterpret_cast<long (*)(long)>(original)(0) == 7 && review_sync_target(0) == 7 &&
+                    Interceptor::SharedInstance()->count() == 0;
+    printf("sync-rolled-back: status=%d backup=%p result=%s\n", status, reinterpret_cast<void *>(original),
+           ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
   }
   dobby_require_near_branch_trampoline(true);

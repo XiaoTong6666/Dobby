@@ -23,6 +23,7 @@ typedef struct InterceptEntry {
   // ARM64 hooks may preserve a BTI landing pad and patch target+4 instead.
   addr_t logical_target;
   uint32_t landing_pad_size;
+  uint32_t landing_pad_insn;
   uint32_t pac_sp_insn;
   addr_t pac_gateway;
   addr_t pac_original_wrapper;

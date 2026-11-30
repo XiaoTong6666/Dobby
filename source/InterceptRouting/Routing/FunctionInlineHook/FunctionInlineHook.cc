@@ -354,7 +354,8 @@ Arm64BackupValidation ValidateArm64Backup(const InterceptEntry *entry, dobby_dum
       return Arm64BackupValidation::Invalid;
     uint32_t landing = 0;
     memcpy(&landing, reinterpret_cast<const void *>(entry->logical_target), sizeof(landing));
-    if (!IsArm64Bti(landing) && !(entry->pac_sp_insn != 0 && entry->pac_sp_insn == landing))
+    if (landing != entry->landing_pad_insn ||
+        (!IsArm64Bti(landing) && !(entry->pac_sp_insn != 0 && entry->pac_sp_insn == landing)))
       return Arm64BackupValidation::Invalid;
   }
 
@@ -591,6 +592,7 @@ PUBLIC int DobbyPrepareHook(const DobbyHookOptions *options, DobbyHookResult *re
   const addr_t logical_target = reinterpret_cast<addr_t>(address);
   addr_t patch_target = logical_target;
   uint32_t landing_pad_size = 0;
+  uint32_t landing_pad_insn = 0;
   uint32_t pac_sp_instruction = 0;
 #if defined(TARGET_ARCH_ARM64)
   if (options->flags & DOBBY_HOOK_PRESERVE_LANDING_PAD) {
@@ -601,12 +603,14 @@ PUBLIC int DobbyPrepareHook(const DobbyHookOptions *options, DobbyHookResult *re
     if (IsArm64Bti(first)) {
       if (logical_target > UINTPTR_MAX - sizeof(uint32_t))
         return Fail(result, DOBBY_HOOK_TARGET_UNSUPPORTED);
+      landing_pad_insn = first;
       landing_pad_size = sizeof(uint32_t);
       patch_target = logical_target + landing_pad_size;
     } else if (IsArm64PacSpLandingPad(first)) {
       if (!(options->flags & DOBBY_HOOK_EXPERIMENTAL_PAC_SP) || options->branch_policy != DOBBY_BRANCH_REQUIRE_NEAR ||
           !(options->flags & DOBBY_HOOK_VALIDATE_BACKUP))
         return Fail(result, DOBBY_HOOK_TARGET_UNSUPPORTED);
+      landing_pad_insn = first;
       landing_pad_size = sizeof(uint32_t);
       patch_target += landing_pad_size;
       pac_sp_instruction = first;
@@ -641,6 +645,7 @@ PUBLIC int DobbyPrepareHook(const DobbyHookOptions *options, DobbyHookResult *re
   auto *entry = pending.get();
   entry->patched_addr = patch_target;
   entry->landing_pad_size = landing_pad_size;
+  entry->landing_pad_insn = landing_pad_insn;
   entry->pac_sp_insn = pac_sp_instruction;
   entry->transaction_id = g_next_transaction_id++;
   entry->branch_policy = options->branch_policy;
@@ -784,6 +789,18 @@ PUBLIC int DobbyCommitHook(DobbyHookHandle handle, DobbyHookResult *result) {
   }
   if (!DobbyOriginalEntryMatches(entry))
     return Fail(result, DOBBY_HOOK_TARGET_CHANGED);
+#if defined(TARGET_ARCH_ARM64)
+  // The retained BTI/PAC instruction is outside the stolen patch span.
+  // Check the exact Prepare snapshot, not merely the landing-pad class.
+  if (entry->landing_pad_size) {
+    if (!IsReadableAddress(entry->logical_target, sizeof(uint32_t)))
+      return Fail(result, DOBBY_HOOK_TARGET_UNVERIFIABLE);
+    uint32_t landing = 0;
+    memcpy(&landing, reinterpret_cast<const void *>(entry->logical_target), sizeof(landing));
+    if (landing != entry->landing_pad_insn)
+      return Fail(result, DOBBY_HOOK_TARGET_CHANGED);
+  }
+#endif
 #if defined(TARGET_ARCH_X64) && !defined(BUILDING_KERNEL) && (defined(__ANDROID__) || defined(__linux__))
   // Recheck the generated code and resume frontier before publication,
   // under the trusted lease if requested. The host must keep the target
@@ -906,17 +923,14 @@ PUBLIC int DobbyHook(void *address, dobby_dummy_func_t replace_func, dobby_dummy
   if (origin_func)
     *origin_func = result.original;
   if (DobbyCommitHook(handle, &result) != RS_SUCCESS) {
-    // If Commit never left a replacement reachable (or completed a fully
-    // synchronized rollback), preserve the long-standing failure contract of
-    // a null output. RECOVERY_REQUIRED is different: replacement code may
-    // still execute, so withdrawing the already-published backup would make a
-    // legacy replacement unable to call the original while Dobby retains the
-    // target for explicit address-based recovery.
+    // Even a synchronized rollback cannot drain calls already executing
+    // replacement code. Executable backup arenas outlive routing metadata.
+    // Keep the original pointer whenever the entry may have been published.
     if (result.handle && !result.ever_published && result.status != DOBBY_HOOK_RECOVERY_REQUIRED) {
       DobbyHookResult aborted = {sizeof(aborted)};
       DobbyAbortHook(handle, &aborted);
     }
-    if (origin_func && result.status != DOBBY_HOOK_RECOVERY_REQUIRED)
+    if (origin_func && !result.ever_published && result.status != DOBBY_HOOK_RECOVERY_REQUIRED)
       *origin_func = nullptr;
     return RS_FAILED;
   }

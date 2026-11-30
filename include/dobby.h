@@ -154,14 +154,12 @@ int DobbyWrap(void *function_address, PreCallTy pre_call, PostCallTy post_call);
 // Legacy one-shot function inline hook.
 //
 // If origin_func is supplied, Dobby publishes the callable original trampoline
-// before the physical entry patch can make replace_func reachable. On a normal
-// failure it resets *origin_func to null. The exceptional failure case is a
-// post-publication recovery failure: Dobby returns RS_FAILED but keeps
-// *origin_func callable and retains target ownership because replace_func may
-// still be reachable. Legacy callers that observe RS_FAILED with a non-null
-// origin must keep that trampoline alive and call DobbyDestroy(address) to
-// complete recovery before forgetting the target. New integrations should use
-// DobbyPrepareHook/DobbyCommitHook and inspect DOBBY_HOOK_RECOVERY_REQUIRED.
+// before the physical entry patch can make replace_func reachable. Failure
+// before publication clears *origin_func. A failure after possible publication
+// leaves the original callable, even if rollback restored the entry, because
+// replacement calls may still be in flight. If recovery is required Dobby
+// also retains target ownership. Use DobbyPrepareHook/DobbyCommitHook for
+// explicit publication and recovery status.
 int DobbyHook(void *address, dobby_dummy_func_t replace_func, dobby_dummy_func_t *origin_func);
 
 // V1 transaction API. A handle is a monotonically assigned process-local ID,
@@ -246,11 +244,7 @@ typedef struct {
   DobbyQuiescenceAcquire acquire;
   DobbyQuiescenceRelease release;
 } DobbyHookOptionsQuiescentV2;
-typedef enum {
-  DOBBY_SYNC_UNSPECIFIED = 0,
-  DOBBY_SYNC_CACHE_ONLY,
-  DOBBY_SYNC_CORE
-} DobbyInstructionSyncMode;
+typedef enum { DOBBY_SYNC_UNSPECIFIED = 0, DOBBY_SYNC_CACHE_ONLY, DOBBY_SYNC_CORE } DobbyInstructionSyncMode;
 typedef struct {
   uint32_t struct_size;
   uint32_t status; // DobbyHookStatus
@@ -265,7 +259,7 @@ typedef struct {
   // not certify remote execution pipelines. Abort may have no writes.
   uint8_t restored_and_synchronized;
   uint8_t ever_published; // a branch may have been fetched before rollback
-  uint8_t sync_mode; // DobbyInstructionSyncMode, selected policy (not success)
+  uint8_t sync_mode;      // DobbyInstructionSyncMode, selected policy (not success)
   uint8_t reserved_bytes[4];
 } DobbyHookResult;
 
