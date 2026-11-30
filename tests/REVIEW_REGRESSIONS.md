@@ -175,3 +175,41 @@ The full run_android_arm64_review.sh includes this case.
 
 The Android 17 x86_64 AVD with ARM64 native translation ran this test,
 but hardware-enforced PAC authentication and BTI are not verified here.
+
+## Strict x64 backup validation
+
+On Linux/Android x86_64, `DOBBY_HOOK_VALIDATE_BACKUP` now independently
+decodes a bounded legacy integer instruction subset before relocation, then
+validates the emitted bytes and literal targets against the original
+instruction boundaries. A supported RIP-relative MOV load/LEA must retain
+its effective address in the generated satellite and return to the exact
+next relocated instruction. Forward direct jumps/short Jcc may only target a
+known later relocated boundary or the exact resume address. No branch into
+stolen bytes, inline literals, replacement or an unverified thunk is accepted.
+
+This is intentionally not a full x86-64 decoder, whole-function CFG proof,
+CET/IBT implementation or process-wide execution lease. Calls, backward
+branches, near Jcc, unknown prefixes, ENDBR64, arbitrary indirect control
+flow and unsupported resume instructions fail closed. The caller must keep
+target mappings and code alive/stable; the maps check is not a lifetime pin.
+The entry trampoline must resolve its own near-data slot to the exact
+replacement address. Commit rechecks the backup, entry slot and resume
+frontier under the trusted lease before writing target bytes. The verifier
+uses a bounded, allocation-free maps prefix reader in this phase.
+ELF pristine verification and concurrent-safe publication remain independent
+checks. No change to legacy behavior is implied.
+
+References used in the design: Linux 5.15 `arch/x86/kernel/uprobes.c`
+(instruction validity and RIP-relative fixups), `arch/x86/kernel/alternative.c`
+(SMP text patch synchronization), Bionic `linker/linker_relocate.cpp`
+(R_X86_64_PC32), glibc `sysdeps/x86_64/dl-machine.h` (runtime ELF
+relocations/PLT). Loader relocation is not evidence that an indirect
+trampoline destination or a multi-byte live text write is safe.
+
+Run `regression_x64_strict_backup` in the host CTest suite or build the
+`dobby_android_x64_backup_review` executable with the existing
+`DOBBY_ANDROID_X64_QUIESCENCE_TEST` option. The fixture covers actual
+MediaProvider entry shape, exact resume, internal forward branch,
+RIP-relative roundtrip, deliberate generated-code corruption before and
+after Prepare, corrupted near-data slot, boundary rejection and refusal
+without a managed lease.

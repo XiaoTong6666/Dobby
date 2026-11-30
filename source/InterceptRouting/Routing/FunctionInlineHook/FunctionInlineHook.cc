@@ -5,6 +5,7 @@
 #include "InterceptRouting/Routing/FunctionInlineHook/FunctionInlineHookRouting.h"
 #include "InterceptRouting/HookFailure.h"
 #include "InterceptRouting/QuiescenceGuard.h"
+#include "InterceptRouting/Routing/FunctionInlineHook/X64BackupValidation.h"
 
 #include <algorithm>
 #include <array>
@@ -658,6 +659,15 @@ PUBLIC int DobbyPrepareHook(const DobbyHookOptions *options, DobbyHookResult *re
     replacement = reinterpret_cast<dobby_dummy_func_t>(entry->pac_gateway);
   }
 #endif
+#if defined(TARGET_ARCH_X64) && !defined(BUILDING_KERNEL) && (defined(__ANDROID__) || defined(__linux__))
+  x64_backup::Plan x64_plan;
+  if (options->flags & DOBBY_HOOK_VALIDATE_BACKUP) {
+    const auto validation = x64_backup::Prepare(entry->patched_addr, reinterpret_cast<addr_t>(replacement), x64_plan);
+    if (validation != x64_backup::Result::Valid)
+      return Fail(result, validation == x64_backup::Result::Invalid ? DOBBY_HOOK_BACKUP_INVALID
+                                                                   : DOBBY_HOOK_TARGET_UNSUPPORTED);
+  }
+#endif
   auto *routing = new FunctionInlineHookRouting(entry, replacement);
 
   // Reserve BEFORE relocation. Another thread's Prepare or legacy DobbyHook
@@ -698,6 +708,13 @@ PUBLIC int DobbyPrepareHook(const DobbyHookOptions *options, DobbyHookResult *re
       Interceptor::SharedInstance()->remove(entry->patched_addr);
       return Fail(result, validation == Arm64BackupValidation::Unsupported ? DOBBY_HOOK_TARGET_UNSUPPORTED
                                                                            : DOBBY_HOOK_BACKUP_INVALID);
+    }
+#elif defined(TARGET_ARCH_X64) && !defined(BUILDING_KERNEL) && (defined(__ANDROID__) || defined(__linux__))
+    const auto validation = x64_backup::Validate(entry, reinterpret_cast<addr_t>(replacement), x64_plan);
+    if (validation != x64_backup::Result::Valid) {
+      Interceptor::SharedInstance()->remove(entry->patched_addr);
+      return Fail(result, validation == x64_backup::Result::Invalid ? DOBBY_HOOK_BACKUP_INVALID
+                                                                   : DOBBY_HOOK_TARGET_UNSUPPORTED);
     }
 #else
     Interceptor::SharedInstance()->remove(entry->patched_addr);
@@ -758,6 +775,22 @@ PUBLIC int DobbyCommitHook(DobbyHookHandle handle, DobbyHookResult *result) {
   }
   if (!DobbyOriginalEntryMatches(entry))
     return Fail(result, DOBBY_HOOK_TARGET_CHANGED);
+#if defined(TARGET_ARCH_X64) && !defined(BUILDING_KERNEL) && (defined(__ANDROID__) || defined(__linux__))
+  // Recheck the generated code and resume frontier while the trusted lease
+  // holds. The host must keep the target mappings alive throughout the
+  // transaction; a lease does not authorize arbitrary external text writers.
+  if (entry->hook_flags & DOBBY_HOOK_VALIDATE_BACKUP) {
+    const auto replacement = entry->routing->GetTrampolineTarget();
+    x64_backup::Plan plan;
+    const auto prepared = x64_backup::Prepare(entry->patched_addr, replacement, plan);
+    const auto validated = prepared == x64_backup::Result::Valid
+                               ? x64_backup::Validate(entry, replacement, plan)
+                               : prepared;
+    if (validated != x64_backup::Result::Valid)
+      return Fail(result, validated == x64_backup::Result::Invalid ? DOBBY_HOOK_BACKUP_INVALID
+                                                                  : DOBBY_HOOK_TARGET_UNSUPPORTED);
+  }
+#endif
   if (!entry->routing->Commit()) {
     const auto cause = PatchCause(entry->routing->LastPatchError());
     result->ever_published = DobbyLastPatchWasPublished();

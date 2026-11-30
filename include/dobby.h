@@ -202,7 +202,9 @@ enum {
   // relocates or overwrites them. Anonymous/JIT targets are unverifiable.
   DOBBY_HOOK_REQUIRE_PRISTINE_ENTRY = 1u << 1,
   // Validate the generated callable original before publication. ARM64
-  // rejects direct cycles into the patched entry/replacement.
+  // rejects direct cycles into the patched entry/replacement. Linux/Android
+  // x64 independently checks a conservative instruction subset and generated
+  // jump/satellite targets; unsupported encodings fail closed.
   DOBBY_HOOK_VALIDATE_BACKUP = 1u << 2,
   // Preserve an architectural indirect-branch landing pad at the logical
   // function entry. On ARM64 a leading BTI instruction remains in place and
