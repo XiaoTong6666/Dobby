@@ -17,6 +17,8 @@ namespace {
 using Fn = int (*)();
 constexpr uint8_t kOriginal[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0xb8, 7, 0, 0, 0, 0x41, 0x5f, 0x5d, 0xc3};
 bool deny_support = false;
+int query_errno = 0;
+bool deny_registration = false;
 int sync_calls = 0, sync_successes = 0, sync_failures_left = 0, queries = 0;
 
 int Replacement() {
@@ -47,10 +49,18 @@ extern "C" long __wrap_syscall(long number, ...) {
     const long cpu = va_arg(ap, long);
     if (cmd == MEMBARRIER_CMD_QUERY) {
       ++queries;
+      if (query_errno) {
+        errno = query_errno;
+        break;
+      }
       if (deny_support) {
         result = 0;
         break;
       }
+    }
+    if (cmd == MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE && deny_registration) {
+      errno = EPERM;
+      break;
     }
     if (cmd == MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE) {
       ++sync_calls;
@@ -125,11 +135,44 @@ int main() {
   // sync-core syscall is not evidence that an arbitrary multi-byte write is safe.
   bool ok = true;
   auto r = Result();
+  auto required = options;
+  required.flags |= DOBBY_HOOK_REQUIRE_SYNC_CORE;
   deny_support = true;
-  ok &= Check(DobbyPrepareHook(&options, &r) == RT_FAILED && r.status == DOBBY_HOOK_SYNC_UNAVAILABLE && !r.handle &&
+  ok &= Check(DobbyPrepareHook(&required, &r) == RT_FAILED && r.status == DOBBY_HOOK_SYNC_UNAVAILABLE && !r.handle &&
                   !r.original && !r.ever_published && unchanged(),
               "missing SYNC_CORE fails before Prepare");
+  for (int error : {0, ENOSYS}) {
+    query_errno = error;
+    int calls_before = sync_calls;
+    r = Result();
+    if (!Check(DobbyPrepareHook(&options, &r) == RT_SUCCESS && r.sync_mode == DOBBY_SYNC_CACHE_ONLY && r.original &&
+                   reinterpret_cast<Fn>(r.original)() == 7,
+               "old kernel permits validated cache-only Prepare"))
+      return 1;
+    auto compat_ticket = r.handle;
+    deny_support = false;
+    query_errno = 0;
+    ok &= Check(DobbyCommitHook(compat_ticket, &r) == RT_SUCCESS && r.sync_mode == DOBBY_SYNC_CACHE_ONLY &&
+                    target() == 99 && sync_calls == calls_before,
+                "cache-only mode pinned across Commit");
+    ok &= Check(DobbyDestroyHook(compat_ticket, &r) == RT_SUCCESS && r.sync_mode == DOBBY_SYNC_CACHE_ONLY &&
+                    unchanged() && sync_calls == calls_before,
+                "cache-only mode pinned across Destroy");
+    deny_support = true;
+  }
   deny_support = false;
+  query_errno = EPERM;
+  r = Result();
+  ok &= Check(DobbyPrepareHook(&options, &r) == RT_FAILED && r.status == DOBBY_HOOK_SYNC_UNAVAILABLE && !r.handle &&
+                  unchanged(),
+              "query permission failure does not downgrade");
+  query_errno = 0;
+  deny_registration = true;
+  r = Result();
+  ok &= Check(DobbyPrepareHook(&options, &r) == RT_FAILED && r.status == DOBBY_HOOK_SYNC_UNAVAILABLE && !r.handle &&
+                  unchanged(),
+              "registration failure does not downgrade");
+  deny_registration = false;
 
   // Generated code must not be returned if its own synchronization fails.
   sync_failures_left = 1;
@@ -142,8 +185,8 @@ int main() {
   int before = sync_calls;
   int successful = sync_successes;
   r = Result();
-  if (!Check(DobbyPrepareHook(&options, &r) == RT_SUCCESS && r.handle && r.original && sync_calls > before &&
-                 sync_successes - successful == sync_calls - before && unchanged(),
+  if (!Check(DobbyPrepareHook(&options, &r) == RT_SUCCESS && r.handle && r.original && r.sync_mode == DOBBY_SYNC_CORE &&
+                 sync_calls > before && sync_successes - successful == sync_calls - before && unchanged(),
              "Prepare synchronizes generated backup without lease"))
     return 1;
   auto ticket = r.handle;

@@ -4,6 +4,7 @@
 #include "InterceptRouting/InterceptRouting.h"
 #include "InterceptRouting/Routing/InstructionInstrument/InstructionInstrumentRouting.h"
 #include "InterceptRouting/HookFailure.h"
+#include "InterceptRouting/InstructionSyncGuard.h"
 #include <memory>
 
 PUBLIC int DobbyInstrument(void *address, dobby_instrument_callback_t pre_handler) {
@@ -27,8 +28,12 @@ PUBLIC int DobbyInstrument(void *address, dobby_instrument_callback_t pre_handle
     return RS_FAILED;
   }
 
+  DobbyScopedInstructionSync sync(0, false);
+  if (!sync.Ready())
+    return RS_FAILED;
   std::unique_ptr<InterceptEntry> pending(new InterceptEntry(kInstructionInstrument, (addr_t)address));
   entry = pending.get();
+  entry->sync_mode = sync.Mode();
 
   auto routing = new InstructionInstrumentRouting(entry, pre_handler, nullptr);
   Interceptor::SharedInstance()->add(entry);

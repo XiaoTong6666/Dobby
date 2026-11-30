@@ -4,30 +4,44 @@
 #include "InterceptEntry.h"
 #include "PlatformUnifiedInterface/ExecMemory/CodePatchTool.h"
 
-// Instruction-stream synchronization and execution exclusion are separate
-// properties. A validated x64 backup opts into SYNC_CORE even without a
-// lease; it does not make a multi-byte entry write concurrent-safe.
-// Keep the mode across code generation, physical writes and their rollbacks.
+// Select once before preparing generated code and preserve that decision
+// for every later transaction phase, including recovery on another thread.
 class DobbyScopedInstructionSync {
 public:
-  DobbyScopedInstructionSync(uint32_t flags, bool has_lease)
-      : enabled_((flags & DOBBY_HOOK_VALIDATE_BACKUP) != 0 || has_lease),
-        previous_(enabled_ ? DobbyExchangeInstructionSync(true) : false) {
+  DobbyScopedInstructionSync(uint32_t flags, bool has_lease) {
+    bool require = has_lease || (flags & DOBBY_HOOK_REQUIRE_SYNC_CORE);
+#if (defined(__aarch64__) || defined(__x86_64__)) && (defined(__ANDROID__) || defined(__linux__))
+    require |= (flags & DOBBY_HOOK_REQUIRE_CONCURRENT_SAFE) != 0;
+#endif
+#if defined(__aarch64__)
+    const bool prefer = true;
+#else
+    const bool prefer = (flags & DOBBY_HOOK_VALIDATE_BACKUP) != 0;
+#endif
+    ready_ = DobbySelectInstructionSync(prefer, require, mode_);
+    previous_ = DobbyExchangeInstructionSync(mode_);
   }
 
   explicit DobbyScopedInstructionSync(const InterceptEntry *entry)
-      : DobbyScopedInstructionSync(entry->hook_flags, entry->quiescence_acquire != nullptr) {
+      : mode_(entry->sync_mode), previous_(DobbyExchangeInstructionSync(mode_)),
+        ready_(mode_ != DOBBY_SYNC_UNSPECIFIED) {
   }
 
   DobbyScopedInstructionSync(const DobbyScopedInstructionSync &) = delete;
   DobbyScopedInstructionSync &operator=(const DobbyScopedInstructionSync &) = delete;
-
   ~DobbyScopedInstructionSync() {
-    if (enabled_)
-      DobbyExchangeInstructionSync(previous_);
+    DobbyExchangeInstructionSync(previous_);
+  }
+
+  bool Ready() const {
+    return ready_ && DobbyEnsureInstructionSync();
+  }
+  uint8_t Mode() const {
+    return mode_;
   }
 
 private:
-  bool enabled_;
-  bool previous_;
+  uint8_t mode_ = DOBBY_SYNC_UNSPECIFIED;
+  uint8_t previous_ = DOBBY_SYNC_UNSPECIFIED;
+  bool ready_ = false;
 };

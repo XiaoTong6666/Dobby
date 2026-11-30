@@ -22,7 +22,9 @@ review_sync_target:
 .size review_sync_target, .-review_sync_target
 )");
 
-static long replacement(long) { return 123; }
+static long replacement(long) {
+  return 123;
+}
 static std::atomic<int> failures{0};
 static std::atomic<bool> deny_support{false};
 extern "C" long __real_syscall(long number, ...);
@@ -53,7 +55,7 @@ int main(int argc, char **argv) {
     deny_support.store(true);
     DobbyHookOptions options{sizeof(DobbyHookOptions),
                              DOBBY_BRANCH_REQUIRE_NEAR,
-                             DOBBY_HOOK_REQUIRE_CONCURRENT_SAFE,
+                             DOBBY_HOOK_REQUIRE_CONCURRENT_SAFE | DOBBY_HOOK_REQUIRE_SYNC_CORE,
                              0,
                              reinterpret_cast<void *>(review_sync_target),
                              reinterpret_cast<dobby_dummy_func_t>(replacement)};
@@ -69,6 +71,27 @@ int main(int argc, char **argv) {
     printf("sync-unsupported: status=%d cause=%u result=%s\n", status, result.status, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
   }
+  if (argc == 2 && (strcmp(argv[1], "--compat") == 0 || strcmp(argv[1], "--compat-real") == 0)) {
+    deny_support.store(strcmp(argv[1], "--compat") == 0);
+    DobbyHookOptions options{sizeof(DobbyHookOptions),
+                             DOBBY_BRANCH_REQUIRE_NEAR,
+                             DOBBY_HOOK_VALIDATE_BACKUP,
+                             0,
+                             reinterpret_cast<void *>(review_sync_target),
+                             reinterpret_cast<dobby_dummy_func_t>(replacement)};
+    DobbyHookResult r{sizeof(r)};
+    bool ok = DobbyPrepareHook(&options, &r) == RS_SUCCESS && r.sync_mode == DOBBY_SYNC_CACHE_ONLY && r.original &&
+              reinterpret_cast<long (*)(long)>(r.original)(0) == 7;
+    if (ok) {
+      const auto ticket = r.handle;
+      ok = DobbyCommitHook(ticket, &r) == RS_SUCCESS && r.sync_mode == DOBBY_SYNC_CACHE_ONLY &&
+           review_sync_target(0) == 123;
+      ok &= DobbyDestroyHook(ticket, &r) == RS_SUCCESS && r.sync_mode == DOBBY_SYNC_CACHE_ONLY &&
+            review_sync_target(0) == 7 && Interceptor::SharedInstance()->count() == 0 && failures.load() == 0;
+    }
+    printf("sync-compat: mode=%u result=%s\n", r.sync_mode, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+  }
   dobby_require_near_branch_trampoline(true);
   dobby_dummy_func_t original = nullptr;
   const int status = DobbyHook(reinterpret_cast<void *>(review_sync_target),
@@ -79,23 +102,21 @@ int main(int argc, char **argv) {
   memcpy(&actual, reinterpret_cast<const void *>(review_sync_target), sizeof(actual));
   dobby_dummy_func_t duplicate = reinterpret_cast<dobby_dummy_func_t>(1);
   const int duplicate_status = DobbyHook(reinterpret_cast<void *>(review_sync_target),
-                                          reinterpret_cast<dobby_dummy_func_t>(replacement), &duplicate);
+                                         reinterpret_cast<dobby_dummy_func_t>(replacement), &duplicate);
   // A caller must explicitly retry restoration and its cross-core barrier
   // before the registry may drop the potentially in-flight branch metadata.
   // Legacy DobbyHook publishes the callable original before Commit. If Commit
   // reaches RECOVERY_REQUIRED, that backup must remain published because an
   // already-entered replacement can still need it while ownership is retained.
-  const bool backup_callable =
-      original != nullptr && reinterpret_cast<long (*)(long)>(original)(0) == 7;
+  const bool backup_callable = original != nullptr && reinterpret_cast<long (*)(long)>(original)(0) == 7;
   const int recovered = entry ? DobbyDestroy(reinterpret_cast<void *>(review_sync_target)) : RT_FAILED;
-  const bool ok = status != RT_SUCCESS && failures.load() == 2 && backup_callable &&
-                  retained_removing && actual == 0xd28000e0u &&
-                  duplicate_status != RT_SUCCESS && duplicate == nullptr &&
+  const bool ok = status != RT_SUCCESS && failures.load() == 2 && backup_callable && retained_removing &&
+                  actual == 0xd28000e0u && duplicate_status != RT_SUCCESS && duplicate == nullptr &&
                   recovered == RT_SUCCESS &&
                   Interceptor::SharedInstance()->find(reinterpret_cast<addr_t>(review_sync_target)) == nullptr &&
                   review_sync_target(0) == 7;
   printf("sync-failure: status=%d sync_failures=%d retained=%d duplicate=%d recovered=%d original=%p result=%s\n",
-         status, failures.load(), entry != nullptr, duplicate_status, recovered,
-         reinterpret_cast<void *>(original), ok ? "PASS" : "FAIL");
+         status, failures.load(), entry != nullptr, duplicate_status, recovered, reinterpret_cast<void *>(original),
+         ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;
 }

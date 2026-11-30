@@ -37,6 +37,7 @@ typedef struct InterceptEntry {
   bool thumb_mode;
   uint32_t branch_policy; // DobbyHookBranchPolicy, per target
   uint32_t hook_flags;
+  uint8_t sync_mode; // pinned DobbyInstructionSyncMode
   // Copied out of DobbyHookOptionsQuiescentV2; never retain caller's stack
   // options struct. Only valid for process-wide managed execution hosts.
   void *quiescence_user_data;

@@ -563,7 +563,7 @@ PUBLIC int DobbyPrepareHook(const DobbyHookOptions *options, DobbyHookResult *re
       options->reserved || options->branch_policy > DOBBY_BRANCH_FORCE_LONG ||
       (options->flags &
        ~(DOBBY_HOOK_REQUIRE_CONCURRENT_SAFE | DOBBY_HOOK_REQUIRE_PRISTINE_ENTRY | DOBBY_HOOK_VALIDATE_BACKUP |
-         DOBBY_HOOK_PRESERVE_LANDING_PAD | DOBBY_HOOK_EXPERIMENTAL_PAC_SP)))
+         DOBBY_HOOK_PRESERVE_LANDING_PAD | DOBBY_HOOK_EXPERIMENTAL_PAC_SP | DOBBY_HOOK_REQUIRE_SYNC_CORE)))
     return Fail(result, DOBBY_HOOK_INVALID_ARGUMENT);
   if (options->struct_size > sizeof(DobbyHookOptions) && options->struct_size < sizeof(DobbyHookOptionsQuiescentV2))
     return Fail(result, DOBBY_HOOK_INVALID_ARGUMENT);
@@ -621,7 +621,7 @@ PUBLIC int DobbyPrepareHook(const DobbyHookOptions *options, DobbyHookResult *re
       (patch_target != logical_target && Interceptor::SharedInstance()->find(patch_target)))
     return Fail(result, DOBBY_HOOK_TARGET_BUSY);
   DobbyScopedInstructionSync sync(options->flags, exclusive != nullptr);
-  if (!DobbyEnsureInstructionSync())
+  if (!sync.Ready())
     return Fail(result, DOBBY_HOOK_SYNC_UNAVAILABLE);
   if (g_next_transaction_id == 0)
     return Fail(result, DOBBY_HOOK_INVALID_STATE); // Never reuse wrapped tickets.
@@ -645,6 +645,8 @@ PUBLIC int DobbyPrepareHook(const DobbyHookOptions *options, DobbyHookResult *re
   entry->transaction_id = g_next_transaction_id++;
   entry->branch_policy = options->branch_policy;
   entry->hook_flags = options->flags;
+  entry->sync_mode = sync.Mode();
+  result->sync_mode = sync.Mode();
   if (exclusive) {
     entry->quiescence_user_data = exclusive->user_data;
     entry->quiescence_acquire = exclusive->acquire;
@@ -720,7 +722,11 @@ PUBLIC int DobbyPrepareHook(const DobbyHookOptions *options, DobbyHookResult *re
     return Fail(result, DOBBY_HOOK_TARGET_UNSUPPORTED);
 #endif
   }
-  if ((options->flags & DOBBY_HOOK_REQUIRE_CONCURRENT_SAFE) && !CanCommitConcurrently(entry)) {
+  bool require_atomic_entry = (options->flags & DOBBY_HOOK_REQUIRE_CONCURRENT_SAFE) != 0;
+#if defined(TARGET_ARCH_ARM64) && (defined(__ANDROID__) || defined(__linux__))
+  require_atomic_entry |= options->branch_policy == DOBBY_BRANCH_REQUIRE_NEAR;
+#endif
+  if (require_atomic_entry && !CanCommitConcurrently(entry)) {
     Interceptor::SharedInstance()->remove(entry->patched_addr);
     return Fail(result, DOBBY_HOOK_CONCURRENCY_UNSUPPORTED);
   }
@@ -750,6 +756,7 @@ PUBLIC int DobbyCommitHook(DobbyHookHandle handle, DobbyHookResult *result) {
     return Fail(result, DOBBY_HOOK_INVALID_STATE);
 
   result->handle = handle;
+  result->sync_mode = entry->sync_mode;
   result->original = CallableOriginal(entry);
   result->patch_size = static_cast<uint32_t>(entry->routing->GetTrampolineBuffer()->GetBufferSize());
 #if defined(TARGET_ARCH_ARM64)
@@ -759,7 +766,7 @@ PUBLIC int DobbyCommitHook(DobbyHookHandle handle, DobbyHookResult *result) {
   result->selected_branch = DOBBY_BRANCH_FORCE_LONG;
 #endif
   DobbyScopedInstructionSync sync(entry);
-  if (!DobbyEnsureInstructionSync())
+  if (!sync.Ready())
     return Fail(result, DOBBY_HOOK_SYNC_UNAVAILABLE);
   DobbyScopedQuiescence exclusive(entry);
   if (!exclusive.Acquire())
@@ -823,6 +830,7 @@ PUBLIC int DobbyAbortHook(DobbyHookHandle handle, DobbyHookResult *result) {
     return Fail(result, DOBBY_HOOK_INVALID_HANDLE);
   if (entry->state != InterceptEntryState::Installing)
     return Fail(result, DOBBY_HOOK_INVALID_STATE);
+  result->sync_mode = entry->sync_mode;
   Interceptor::SharedInstance()->remove(entry->logical_target);
   delete entry;
   result->restored_and_synchronized = 1; // Target was never patched.
@@ -838,6 +846,7 @@ PUBLIC int DobbyDestroyHook(DobbyHookHandle handle, DobbyHookResult *result) {
     return Fail(result, DOBBY_HOOK_INVALID_HANDLE);
   if (entry->state == InterceptEntryState::Installing)
     return Fail(result, DOBBY_HOOK_INVALID_STATE);
+  result->sync_mode = entry->sync_mode;
   if (entry->state == InterceptEntryState::Active && !DobbyInstalledEntryMatches(entry)) {
     result->handle = handle;
     result->original = CallableOriginal(entry);
@@ -903,6 +912,10 @@ PUBLIC int DobbyHook(void *address, dobby_dummy_func_t replace_func, dobby_dummy
     // still execute, so withdrawing the already-published backup would make a
     // legacy replacement unable to call the original while Dobby retains the
     // target for explicit address-based recovery.
+    if (result.handle && !result.ever_published && result.status != DOBBY_HOOK_RECOVERY_REQUIRED) {
+      DobbyHookResult aborted = {sizeof(aborted)};
+      DobbyAbortHook(handle, &aborted);
+    }
     if (origin_func && result.status != DOBBY_HOOK_RECOVERY_REQUIRED)
       *origin_func = nullptr;
     return RS_FAILED;

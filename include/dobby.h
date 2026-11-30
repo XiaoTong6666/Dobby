@@ -205,7 +205,7 @@ enum {
   // rejects direct cycles into the patched entry/replacement. Linux/Android
   // x64 independently checks a conservative instruction subset and generated
   // jump/satellite targets; unsupported encodings fail closed. Validated
-  // x64 transactions also require process-wide SYNC_CORE on code writes,
+  // x64 transactions prefer process-wide SYNC_CORE on code writes,
   // including restoration. This alone does not guarantee concurrent safety.
   DOBBY_HOOK_VALIDATE_BACKUP = 1u << 2,
   // Preserve an architectural indirect-branch landing pad at the logical
@@ -215,6 +215,8 @@ enum {
   // Opt-in PAC-SP entry preservation and replacement/original gateways.
   // Hardware PAC/BTI validation is still required on native ARM64 devices.
   DOBBY_HOOK_EXPERIMENTAL_PAC_SP = 1u << 4,
+  // Require kernel SYNC_CORE instead of allowing cache-only compatibility.
+  DOBBY_HOOK_REQUIRE_SYNC_CORE = 1u << 5,
 };
 typedef struct {
   uint32_t struct_size;
@@ -244,6 +246,11 @@ typedef struct {
   DobbyQuiescenceAcquire acquire;
   DobbyQuiescenceRelease release;
 } DobbyHookOptionsQuiescentV2;
+typedef enum {
+  DOBBY_SYNC_UNSPECIFIED = 0,
+  DOBBY_SYNC_CACHE_ONLY,
+  DOBBY_SYNC_CORE
+} DobbyInstructionSyncMode;
 typedef struct {
   uint32_t struct_size;
   uint32_t status; // DobbyHookStatus
@@ -254,9 +261,12 @@ typedef struct {
   DobbyHookHandle handle;      // nonzero only while the transaction is owned
   dobby_dummy_func_t original; // callable after successful Prepare
   uint8_t target_may_be_patched;
+  // Restoration completed under the selected sync_mode; CACHE_ONLY does
+  // not certify remote execution pipelines. Abort may have no writes.
   uint8_t restored_and_synchronized;
   uint8_t ever_published; // a branch may have been fetched before rollback
-  uint8_t reserved_bytes[5];
+  uint8_t sync_mode; // DobbyInstructionSyncMode, selected policy (not success)
+  uint8_t reserved_bytes[4];
 } DobbyHookResult;
 
 int DobbyPrepareHook(const DobbyHookOptions *options, DobbyHookResult *result);

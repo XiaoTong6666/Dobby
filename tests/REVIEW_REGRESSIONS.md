@@ -149,10 +149,11 @@ the failed install to retain metadata even if local bytes match the original,
 reject duplicate installs, and release that metadata only after explicit
 Destroy successfully re-synchronizes the original instruction stream.
 
-On AArch64 Linux/Android, this fork requires kernel sync-core membarrier
-support (Linux 4.16 or a suitable vendor backport). On older kernels lacking
-that capability, CodePatch intentionally fails closed rather than treating
-a local cache flush as cross-core synchronization.
+On AArch64 Linux/Android, the default prefers kernel sync-core membarrier
+support (Linux 4.16 or a suitable vendor backport). Missing capability permits
+cache-only compatibility unless DOBBY_HOOK_REQUIRE_SYNC_CORE or
+DOBBY_HOOK_REQUIRE_CONCURRENT_SAFE is requested.
+Cache-only mode is not proof of cross-core execution synchronization.
 
 This establishes the synchronized single-instruction path on tested
 systems, not the safety of long patches under concurrent execution or
@@ -217,10 +218,10 @@ without a managed lease.
 ## Validated x64 instruction synchronization
 
 Linux/Android x64 transactions opting into DOBBY_HOOK_VALIDATE_BACKUP,
-or the existing trusted quiescence lease, now require kernel SYNC_CORE
+now prefer kernel SYNC_CORE; a trusted quiescence lease still requires it
 throughout Prepare (generated code), Commit, Destroy and Recover, including
 physical rollback writes. The shared patch backend registers and checks the
-capability before modifying code. Missing support fails closed. If a write's
+capability before modifying code. Missing support selects cache-only mode unless explicitly required. If a write's
 synchronization fails, a successful synchronized rollback can release the
 transaction; an unsynchronized rollback retains its ownership for recovery.
 
@@ -238,3 +239,20 @@ and synchronization failures; it verifies the generated backup, separate
 Commit/Destroy threads, ticket and address-based removal, rollback,
 retained ownership/recovery and unchanged legacy behavior. The fixture
 does not execute the target concurrently with a multi-byte text write.
+
+
+### Older kernel compatibility
+
+ARM64 defaults to SYNC_CORE when advertised, otherwise ClearCache. Validated
+x64 transactions use the same preference; x64 legacy hooks remain cache-only.
+DOBBY_HOOK_REQUIRE_SYNC_CORE, strict concurrent-safe mode and the trusted
+x64 lease never downgrade. ARM64 REQUIRE_NEAR still enforces one aligned
+four-byte instruction without the strict concurrent-safe flag.
+Only missing capability bits or ENOSYS permit fallback; query errors other
+than ENOSYS, registration failures and barrier failures remain errors.
+The selected mode is pinned to the transaction through Commit/Destroy/Recover.
+DobbyHookResult.sync_mode uses one formerly reserved byte and distinguishes
+CACHE_ONLY from CORE; restored_and_synchronized refers to restoration under
+that selected mode, not an unconditional remote pipeline guarantee.
+Run the ARM64 sync fixture with --compat (injected missing support),
+--compat-real (actual missing support) and --unsupported on old kernels.

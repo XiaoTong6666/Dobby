@@ -21,6 +21,7 @@ InterceptEntry::InterceptEntry(InterceptEntryType type, addr_t address) {
   this->thumb_mode = false;
   this->branch_policy = DOBBY_BRANCH_LEGACY;
   this->hook_flags = 0;
+  this->sync_mode = DOBBY_SYNC_UNSPECIFIED;
   this->quiescence_user_data = nullptr;
   this->quiescence_acquire = nullptr;
   this->quiescence_release = nullptr;

@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <inttypes.h>
+#include <errno.h>
 #if defined(__ANDROID__) || defined(__linux__)
 #include <sys/syscall.h>
 #if defined(__aarch64__) || defined(__x86_64__)
@@ -33,11 +34,11 @@ static int ProtectPage(void *page, size_t size, int permission) {
 // stopped executing a previously installed branch.
 static thread_local bool g_last_patch_failure_synchronized = true;
 static thread_local bool g_last_patch_ever_published = false;
-#if defined(__x86_64__) && (defined(__ANDROID__) || defined(__linux__))
-static thread_local bool g_x64_sync_core = false;
-bool DobbyExchangeInstructionSync(bool required) {
-  const bool previous = g_x64_sync_core;
-  g_x64_sync_core = required;
+#if (defined(__aarch64__) || defined(__x86_64__)) && (defined(__ANDROID__) || defined(__linux__))
+static thread_local uint8_t g_sync_mode = DOBBY_SYNC_UNSPECIFIED;
+uint8_t DobbyExchangeInstructionSync(uint8_t mode) {
+  const auto previous = g_sync_mode;
+  g_sync_mode = mode;
   return previous;
 }
 #endif
@@ -53,36 +54,62 @@ bool DobbyLastPatchWasPublished() {
 // executes a context-synchronizing operation on sibling threads as well.
 // Register before editing: if the kernel cannot provide this guarantee, do
 // not install a patch and claim that another CPU will observe it on return.
-static bool RegisterProcessInstructionSync() {
 #if (defined(__aarch64__) || defined(__x86_64__)) && (defined(__ANDROID__) || defined(__linux__))
-  constexpr int required =
-      MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE;
+static constexpr int kSyncCommands =
+    MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE;
+
+bool DobbySelectInstructionSync(bool prefer, bool require, uint8_t &mode) {
+  mode = DOBBY_SYNC_UNSPECIFIED;
+  if (!prefer && !require) {
+    mode = DOBBY_SYNC_CACHE_ONLY;
+    return true;
+  }
   const long available = syscall(SYS_membarrier, static_cast<long>(MEMBARRIER_CMD_QUERY), 0L, 0L, 0L);
-  return available >= 0 && (available & required) == required &&
-         syscall(SYS_membarrier, static_cast<long>(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE), 0L, 0L, 0L) ==
-             0;
-#else
+  if ((available >= 0 && (available & kSyncCommands) != kSyncCommands) || (available < 0 && errno == ENOSYS)) {
+    if (require)
+      return false;
+    mode = DOBBY_SYNC_CACHE_ONLY;
+    return true;
+  }
+  if (available < 0)
+    return false;
+  mode = DOBBY_SYNC_CORE;
   return true;
-#endif
 }
 
-#if (defined(__aarch64__) || defined(__x86_64__)) && (defined(__ANDROID__) || defined(__linux__))
-static bool InstructionSyncRequired() {
-#if defined(__aarch64__)
-  return true;
-#else
-  return g_x64_sync_core;
-#endif
+static bool RegisterProcessInstructionSync() {
+  const long available = syscall(SYS_membarrier, static_cast<long>(MEMBARRIER_CMD_QUERY), 0L, 0L, 0L);
+  return available >= 0 && (available & kSyncCommands) == kSyncCommands &&
+         syscall(SYS_membarrier, static_cast<long>(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE), 0L, 0L, 0L) ==
+             0;
 }
 
 bool DobbyEnsureInstructionSync() {
-  return !InstructionSyncRequired() || RegisterProcessInstructionSync();
+  return g_sync_mode != DOBBY_SYNC_CORE || RegisterProcessInstructionSync();
 }
 #endif
 
-static bool SynchronizeProcessInstructionStreams() {
+static bool SelectPatchSync(uint8_t &mode) {
 #if (defined(__aarch64__) || defined(__x86_64__)) && (defined(__ANDROID__) || defined(__linux__))
-  if (InstructionSyncRequired())
+  mode = g_sync_mode;
+  if (mode == DOBBY_SYNC_UNSPECIFIED && !DobbySelectInstructionSync(
+#if defined(__aarch64__)
+                                            true,
+#else
+                                            false,
+#endif
+                                            false, mode))
+    return false;
+  return mode != DOBBY_SYNC_CORE || RegisterProcessInstructionSync();
+#else
+  mode = DOBBY_SYNC_CACHE_ONLY;
+  return true;
+#endif
+}
+
+static bool SynchronizeProcessInstructionStreams(uint8_t mode) {
+#if (defined(__aarch64__) || defined(__x86_64__)) && (defined(__ANDROID__) || defined(__linux__))
+  if (mode == DOBBY_SYNC_CORE)
     return syscall(SYS_membarrier, static_cast<long>(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE), 0L, 0L, 0L) == 0;
 #endif
   return true;
@@ -170,7 +197,8 @@ PUBLIC MemoryOperationError DobbyCodePatch(void *address, uint8_t *buffer, uint3
     release_scratch();
     return kMemoryOperationError;
   }
-  if (!DobbyEnsureInstructionSync()) {
+  uint8_t sync_mode;
+  if (!SelectPatchSync(sync_mode)) {
     release_scratch();
     return kInstructionSyncUnavailable;
   }
@@ -228,7 +256,7 @@ PUBLIC MemoryOperationError DobbyCodePatch(void *address, uint8_t *buffer, uint3
     ClearCache(address, static_cast<uint8_t *>(address) + buffer_size);
     // A completed cache flush is not by itself a synchronization point for
     // the execution pipelines of the other cores in the process.
-    restore_failed = !SynchronizeProcessInstructionStreams();
+    restore_failed = !SynchronizeProcessInstructionStreams(sync_mode);
     synchronization_failed = restore_failed;
     if (!restore_failed)
       g_last_patch_failure_synchronized = true;
@@ -254,7 +282,7 @@ PUBLIC MemoryOperationError DobbyCodePatch(void *address, uint8_t *buffer, uint3
       ClearCache(address, static_cast<uint8_t *>(address) + buffer_size);
       // This cannot make a failed installation successful; it only helps
       // propagate the restored original instruction stream to other cores.
-      rollback_synchronized = SynchronizeProcessInstructionStreams();
+      rollback_synchronized = SynchronizeProcessInstructionStreams(sync_mode);
     } else {
       // Avoid an allocator-backed logging call while a partially installed
       // hook of free()/malloc() might still be active.

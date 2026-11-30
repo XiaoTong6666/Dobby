@@ -26,7 +26,7 @@ PUBLIC int DobbyDestroy(void *address) {
   auto entry = Interceptor::SharedInstance()->find((addr_t)address);
   if (entry && (entry->state == InterceptEntryState::Active || entry->state == InterceptEntryState::Removing)) {
     DobbyScopedInstructionSync sync(entry);
-    if (!DobbyEnsureInstructionSync()) {
+    if (!sync.Ready()) {
       if (entry->routing)
         entry->routing->RecordPatchError(kInstructionSyncUnavailable);
       return RT_FAILED;
