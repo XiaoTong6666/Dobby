@@ -33,9 +33,22 @@
 #endif
 
 #if defined(ANDROID) && !defined(ANDROID_LOG_STDOUT)
+#ifndef ANDROID_LOG_TAG
 #define ANDROID_LOG_TAG "Dobby"
+#endif
 
 #include <android/log.h>
+
+#ifdef DOBBY_LOG_COMPONENT
+static void AndroidComponentLog(int priority, const char *format, va_list args) {
+  char message[4096];
+  const int prefix_size = snprintf(message, sizeof(message), "[" DOBBY_LOG_COMPONENT "] ");
+  if (prefix_size < 0 || static_cast<size_t>(prefix_size) >= sizeof(message))
+    return;
+  vsnprintf(message + prefix_size, sizeof(message) - prefix_size, format, args);
+  __android_log_write(priority, ANDROID_LOG_TAG, message);
+}
+#endif
 
 #endif
 
@@ -198,7 +211,11 @@ void OSPrint::Print(const char *format, ...) {
 
 void OSPrint::VPrint(const char *format, va_list args) {
 #if defined(ANDROID) && !defined(ANDROID_LOG_STDOUT)
+#ifdef DOBBY_LOG_COMPONENT
+  AndroidComponentLog(ANDROID_LOG_INFO, format, args);
+#else
   __android_log_vprint(ANDROID_LOG_INFO, ANDROID_LOG_TAG, format, args);
+#endif
 #else
   vprintf(format, args);
 #endif
@@ -213,7 +230,11 @@ void OSPrint::PrintError(const char *format, ...) {
 
 void OSPrint::VPrintError(const char *format, va_list args) {
 #if defined(ANDROID) && !defined(ANDROID_LOG_STDOUT)
-  __android_log_vprint(ANDROID_LOG_ERROR, LOG_TAG, format, args);
+#ifdef DOBBY_LOG_COMPONENT
+  AndroidComponentLog(ANDROID_LOG_ERROR, format, args);
+#else
+  __android_log_vprint(ANDROID_LOG_ERROR, ANDROID_LOG_TAG, format, args);
+#endif
 #else
   vfprintf(stderr, format, args);
 #endif

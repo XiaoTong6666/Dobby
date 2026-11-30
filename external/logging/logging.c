@@ -27,12 +27,18 @@
 #endif
 
 #if defined(__ANDROID__)
+#ifndef ANDROID_LOG_TAG
 #define ANDROID_LOG_TAG "Dobby"
+#endif
 #include <android/log.h>
 #endif
 
 static int g_log_level = 1;
+#ifdef DOBBY_LOG_COMPONENT
+static char g_log_tag[64] = "[" DOBBY_LOG_COMPONENT "] ";
+#else
 static char g_log_tag[64] = {0};
+#endif
 static bool time_tag_enabled = false;
 static bool syslog_enabled = false;
 static bool file_log_enabled = false;
