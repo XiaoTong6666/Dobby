@@ -2,6 +2,7 @@
 #include "Interceptor.h"
 #include "InterceptRouting/HookFailure.h"
 #include "InterceptRouting/QuiescenceGuard.h"
+#include "InterceptRouting/InstructionSyncGuard.h"
 
 __attribute__((constructor)) static void ctor() {
   DLOG(-1, "================================");
@@ -24,6 +25,12 @@ PUBLIC int DobbyDestroy(void *address) {
 #endif
   auto entry = Interceptor::SharedInstance()->find((addr_t)address);
   if (entry && (entry->state == InterceptEntryState::Active || entry->state == InterceptEntryState::Removing)) {
+    DobbyScopedInstructionSync sync(entry);
+    if (!DobbyEnsureInstructionSync()) {
+      if (entry->routing)
+        entry->routing->RecordPatchError(kInstructionSyncUnavailable);
+      return RT_FAILED;
+    }
     DobbyScopedQuiescence exclusive(entry);
     if (!exclusive.Acquire())
       return RT_FAILED;

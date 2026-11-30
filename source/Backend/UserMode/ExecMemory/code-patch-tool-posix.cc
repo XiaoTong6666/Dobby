@@ -34,9 +34,11 @@ static int ProtectPage(void *page, size_t size, int permission) {
 static thread_local bool g_last_patch_failure_synchronized = true;
 static thread_local bool g_last_patch_ever_published = false;
 #if defined(__x86_64__) && (defined(__ANDROID__) || defined(__linux__))
-static thread_local bool g_exclusive_x64_sync_core = false;
-void DobbySetExclusiveInstructionSync(bool required) {
-  g_exclusive_x64_sync_core = required;
+static thread_local bool g_x64_sync_core = false;
+bool DobbyExchangeInstructionSync(bool required) {
+  const bool previous = g_x64_sync_core;
+  g_x64_sync_core = required;
+  return previous;
 }
 #endif
 bool DobbyLastPatchFailureWasSynchronized() {
@@ -64,27 +66,26 @@ static bool RegisterProcessInstructionSync() {
 #endif
 }
 
-#if defined(__aarch64__) && (defined(__ANDROID__) || defined(__linux__))
-bool DobbyEnsureInstructionSync() {
-  return RegisterProcessInstructionSync();
-}
+#if (defined(__aarch64__) || defined(__x86_64__)) && (defined(__ANDROID__) || defined(__linux__))
+static bool InstructionSyncRequired() {
+#if defined(__aarch64__)
+  return true;
+#else
+  return g_x64_sync_core;
 #endif
-#if defined(__x86_64__) && (defined(__ANDROID__) || defined(__linux__))
-bool DobbyEnsureExclusiveInstructionSync() {
-  return RegisterProcessInstructionSync();
+}
+
+bool DobbyEnsureInstructionSync() {
+  return !InstructionSyncRequired() || RegisterProcessInstructionSync();
 }
 #endif
 
 static bool SynchronizeProcessInstructionStreams() {
-#if defined(__aarch64__) && (defined(__ANDROID__) || defined(__linux__))
-  return syscall(SYS_membarrier, static_cast<long>(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE), 0L, 0L, 0L) == 0;
-#elif defined(__x86_64__) && (defined(__ANDROID__) || defined(__linux__))
-  if (g_exclusive_x64_sync_core)
+#if (defined(__aarch64__) || defined(__x86_64__)) && (defined(__ANDROID__) || defined(__linux__))
+  if (InstructionSyncRequired())
     return syscall(SYS_membarrier, static_cast<long>(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE), 0L, 0L, 0L) == 0;
-  return true;
-#else
-  return true;
 #endif
+  return true;
 }
 
 static bool GetOriginalProtections(uintptr_t first, uintptr_t last, size_t page_size, int *protections,
@@ -169,11 +170,7 @@ PUBLIC MemoryOperationError DobbyCodePatch(void *address, uint8_t *buffer, uint3
     release_scratch();
     return kMemoryOperationError;
   }
-  if (!DobbyEnsureInstructionSync()
-#if defined(__x86_64__) && (defined(__ANDROID__) || defined(__linux__))
-      || (g_exclusive_x64_sync_core && !DobbyEnsureExclusiveInstructionSync())
-#endif
-  ) {
+  if (!DobbyEnsureInstructionSync()) {
     release_scratch();
     return kInstructionSyncUnavailable;
   }

@@ -204,7 +204,9 @@ enum {
   // Validate the generated callable original before publication. ARM64
   // rejects direct cycles into the patched entry/replacement. Linux/Android
   // x64 independently checks a conservative instruction subset and generated
-  // jump/satellite targets; unsupported encodings fail closed.
+  // jump/satellite targets; unsupported encodings fail closed. Validated
+  // x64 transactions also require process-wide SYNC_CORE on code writes,
+  // including restoration. This alone does not guarantee concurrent safety.
   DOBBY_HOOK_VALIDATE_BACKUP = 1u << 2,
   // Preserve an architectural indirect-branch landing pad at the logical
   // function entry. On ARM64 a leading BTI instruction remains in place and
@@ -229,7 +231,8 @@ typedef struct {
 // overwritten instruction range. It must not call Dobby or return until that
 // condition holds. release() restores execution. Dobby keeps the lease across
 // write, rollback and sync-core. This does NOT make an arbitrary process with
-// uncooperative threads safe; use the base options to fail closed there.
+// uncooperative threads safe; REQUIRE_CONCURRENT_SAFE without a lease
+// fails closed on x64 even when backup validation and SYNC_CORE are enabled.
 // user_data and both callbacks MUST remain valid until successful Destroy or
 // explicit recovery has released the transaction. A failed Commit or Destroy
 // may retain that ownership; freeing the host before cleanup is invalid.

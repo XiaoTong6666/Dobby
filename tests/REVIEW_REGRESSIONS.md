@@ -194,7 +194,7 @@ flow and unsupported resume instructions fail closed. The caller must keep
 target mappings and code alive/stable; the maps check is not a lifetime pin.
 The entry trampoline must resolve its own near-data slot to the exact
 replacement address. Commit rechecks the backup, entry slot and resume
-frontier under the trusted lease before writing target bytes. The verifier
+frontier before writing target bytes, under the trusted lease when requested. The verifier
 uses a bounded, allocation-free maps prefix reader in this phase.
 ELF pristine verification and concurrent-safe publication remain independent
 checks. No change to legacy behavior is implied.
@@ -213,3 +213,28 @@ MediaProvider entry shape, exact resume, internal forward branch,
 RIP-relative roundtrip, deliberate generated-code corruption before and
 after Prepare, corrupted near-data slot, boundary rejection and refusal
 without a managed lease.
+
+## Validated x64 instruction synchronization
+
+Linux/Android x64 transactions opting into DOBBY_HOOK_VALIDATE_BACKUP,
+or the existing trusted quiescence lease, now require kernel SYNC_CORE
+throughout Prepare (generated code), Commit, Destroy and Recover, including
+physical rollback writes. The shared patch backend registers and checks the
+capability before modifying code. Missing support fails closed. If a write's
+synchronization fails, a successful synchronized rollback can release the
+transaction; an unsynchronized rollback retains its ownership for recovery.
+
+The requirement is derived from the transaction on each calling thread and
+the scoped mode restores its previous value. Legacy x64 hooks without these
+options are unchanged. SYNC_CORE does not prevent execution inside the stolen
+instruction span during a multi-byte write; REQUIRE_CONCURRENT_SAFE still
+requires a valid lease. A caller choosing only backup validation remains
+responsible for the execution conditions of the patch and restoration.
+
+Run regression_x64_validated_sync_core in CTest or build
+dobby_android_x64_sync_review with DOBBY_ANDROID_X64_QUIESCENCE_TEST=ON.
+The fixture counts real membarrier syscalls and injects unavailable support
+and synchronization failures; it verifies the generated backup, separate
+Commit/Destroy threads, ticket and address-based removal, rollback,
+retained ownership/recovery and unchanged legacy behavior. The fixture
+does not execute the target concurrently with a multi-byte text write.
